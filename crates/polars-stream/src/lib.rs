@@ -1,4 +1,6 @@
 #![recursion_limit = "256"]
+#[cfg(feature = "parquet")]
+mod direct_column_forwarding;
 mod dispatch;
 mod skeleton;
 

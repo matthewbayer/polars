@@ -44,6 +44,9 @@ const PARQUET_BINARY_STATISTICS_TRUNCATE_LENGTH: &str =
     "POLARS_PARQUET_BINARY_STATISTICS_TRUNCATE_LEN";
 const DEFAULT_PARQUET_BINARY_STATISTICS_TRUNCATE_LENGTH: u64 = 64;
 
+const PARQUET_DIRECT_COLUMN_FORWARDING: &str = "POLARS_PARQUET_DIRECT_COLUMN_FORWARDING";
+const DEFAULT_PARQUET_DIRECT_COLUMN_FORWARDING: bool = false;
+
 const PRUNE_PARQUET_METADATA: &str = "POLARS_PRUNE_PARQUET_METADATA";
 const DEFAULT_PRUNE_PARQUET_METADATA: bool = false;
 
@@ -194,6 +197,7 @@ static KNOWN_OPTIONS: &[&str] = &[
     IDEAL_MORSEL_SIZE,
     ENGINE_AFFINITY,
     PARQUET_BINARY_STATISTICS_TRUNCATE_LENGTH,
+    PARQUET_DIRECT_COLUMN_FORWARDING,
     PRUNE_PARQUET_METADATA,
     ALLOW_NESTED_CSPE,
     RESOLVE_METADATA_LEVEL,
@@ -268,6 +272,7 @@ pub struct Config {
     ideal_morsel_size: AtomicU64,
     engine_affinity: AtomicU8,
     parquet_binary_statistics_truncate_length: AtomicU64,
+    parquet_direct_column_forwarding: AtomicBool,
     prune_parquet_metadata: AtomicBool,
     allow_nested_cspe: AtomicBool,
     resolve_metadata_level: AtomicU8,
@@ -329,6 +334,9 @@ impl Config {
             engine_affinity: AtomicU8::new(DEFAULT_ENGINE_AFFINITY as u8),
             parquet_binary_statistics_truncate_length: AtomicU64::new(
                 DEFAULT_PARQUET_BINARY_STATISTICS_TRUNCATE_LENGTH,
+            ),
+            parquet_direct_column_forwarding: AtomicBool::new(
+                DEFAULT_PARQUET_DIRECT_COLUMN_FORWARDING,
             ),
             prune_parquet_metadata: AtomicBool::new(DEFAULT_PRUNE_PARQUET_METADATA),
             resolve_metadata_level: AtomicU8::new(ResolveMode::default() as u8),
@@ -504,6 +512,11 @@ impl Config {
                     Ordering::Relaxed,
                 )
             },
+            PARQUET_DIRECT_COLUMN_FORWARDING => self.parquet_direct_column_forwarding.store(
+                val.and_then(|x| parse::parse_bool(var, x))
+                    .unwrap_or(DEFAULT_PARQUET_DIRECT_COLUMN_FORWARDING),
+                Ordering::Relaxed,
+            ),
             PRUNE_PARQUET_METADATA => self.prune_parquet_metadata.store(
                 val.and_then(|x| parse::parse_bool(var, x))
                     .unwrap_or(DEFAULT_PRUNE_PARQUET_METADATA),
@@ -763,6 +776,11 @@ impl Config {
     #[inline(always)]
     pub fn engine_affinity(&self) -> Engine {
         Engine::from_discriminant(self.engine_affinity.load(Ordering::Relaxed))
+    }
+
+    pub fn parquet_direct_column_forwarding(&self) -> bool {
+        self.parquet_direct_column_forwarding
+            .load(Ordering::Relaxed)
     }
 
     /// Target byte length to truncate statistics to for binary/string columns in parquet.

@@ -1,6 +1,7 @@
 mod column_chunk;
 mod compression;
 mod file;
+mod forward;
 mod indexes;
 pub(crate) mod page;
 mod row_group;
@@ -16,6 +17,7 @@ mod dyn_iter;
 pub use compression::{Compressor, compress};
 pub use dyn_iter::{DynIter, DynStreamingIterator};
 pub use file::{FileWriter, write_metadata_sidecar};
+pub use forward::try_forward_column;
 use polars_parquet_format::thrift::protocol::{TCompactOutputProtocol, TOutputProtocol};
 pub use row_group::ColumnOffsetsMetadata;
 
