@@ -2253,3 +2253,110 @@ def test_scan_parquet_is_in_imploded_series_skips_row_groups_30922(
     out = q.collect(engine=engine)
     assert "reading 1 / 10 row groups" in capfd.readouterr().err
     assert out["x"].to_list() == [305, 312, 350]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("dictionary", [True, False])
+def test_parquet_direct_column_forwarding(
+    dictionary: bool,
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    source, dest = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    df = pl.DataFrame(
+        {
+            "key": [3, None, 3, 4, 1, None, 1, 8],
+            "offset": [8, None, 2, 1, 2, None, 9, 0],
+            "no_page_stats": [None, 6, 2, None, 0, 1, 3, 9],
+            "quantity": [0, 2, 8, 4, 8, 5, 4, 2],
+        }
+    )
+    pq.write_table(
+        df.to_arrow(),
+        source,
+        row_group_size=4,
+        compression="snappy",
+        use_dictionary=["key"] if dictionary else False,
+        column_encoding=None if dictionary else {"key": "DELTA_BINARY_PACKED"},
+        write_statistics=["key", "offset", "quantity"],
+        write_page_index=False,
+    )
+    plmonkeypatch.setenv("POLARS_PARQUET_DIRECT_COLUMN_FORWARDING", "1")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    expr = pl.col("quantity").clip(upper_bound=5) + pl.col("offset").fill_null(0)
+    pl.scan_parquet(source).with_columns(expr).sink_parquet(
+        dest, compression="zstd", compression_level=1, row_group_size=4
+    )
+    assert "forwarded 4 column chunks" in capfd.readouterr().err
+    assert_frame_equal(pl.read_parquet(dest), df.with_columns(expr))
+    written = pq.ParquetFile(dest).metadata
+    assert written.num_row_groups == 2
+    for i in range(2):
+        chunk = written.row_group(i).column(0)
+        assert chunk.compression == "ZSTD"
+        assert chunk.has_dictionary_page == dictionary
+        if not dictionary:
+            assert "DELTA_BINARY_PACKED" in chunk.encodings
+        assert chunk.statistics.null_count == 1
+        assert written.row_group(i).column(2).statistics.has_min_max
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("case", ["filter", "row_group_size", "data_page_size"])
+def test_parquet_direct_column_forwarding_fallback(
+    case: str,
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    source, dest = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    df = pl.DataFrame({"a": list(range(12)), "b": [1, None, 3] * 4})
+    df.write_parquet(source, row_group_size=4)
+    plan = pl.scan_parquet(source)
+    if case == "filter":
+        plan = plan.filter(pl.col("a") % 2 == 0)
+    expected = plan.collect()
+    plmonkeypatch.setenv("POLARS_PARQUET_DIRECT_COLUMN_FORWARDING", "1")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    plan.sink_parquet(
+        dest,
+        row_group_size=3 if case == "row_group_size" else 4,
+        data_page_size=64 if case == "data_page_size" else None,
+    )
+    assert "[ParquetSink]: forwarded" not in capfd.readouterr().err
+    assert_frame_equal(pl.read_parquet(dest), expected)
+    if case == "row_group_size":
+        meta = pq.ParquetFile(dest).metadata
+        assert [meta.row_group(i).num_rows for i in range(meta.num_row_groups)] == [
+            3
+        ] * 4
+
+
+@pytest.mark.write_disk
+def test_parquet_direct_column_forwarding_plain_strings(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    source, dest = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    df = pl.DataFrame(
+        {"s": [None if i % 5 == 0 else f"value-{i:012}" for i in range(2048)]}
+    )
+    pq.write_table(
+        df.to_arrow(),
+        source,
+        compression="zstd",
+        compression_level=1,
+        row_group_size=1024,
+        data_page_size=256,
+        write_batch_size=32,
+        use_dictionary=False,
+    )
+    plmonkeypatch.setenv("POLARS_PARQUET_DIRECT_COLUMN_FORWARDING", "1")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    pl.scan_parquet(source).select(pl.col("s").alias("renamed")).sink_parquet(
+        dest,
+        compression="zstd",
+        compression_level=1,
+    )
+    assert "forwarded 2 column chunks" in capfd.readouterr().err
+    assert_frame_equal(pl.read_parquet(dest), df.rename({"s": "renamed"}))

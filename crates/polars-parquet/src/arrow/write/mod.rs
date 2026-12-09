@@ -49,7 +49,7 @@ pub use crate::parquet::schema::types::{
 };
 pub use crate::parquet::write::{
     Compressor, DynIter, DynStreamingIterator, RowGroupIterColumns, Version, compress,
-    write_metadata_sidecar,
+    try_forward_column, write_metadata_sidecar,
 };
 pub use crate::parquet::{FallibleStreamingIterator, fallible_streaming_iterator};
 use crate::write::fixed_size_binary::build_statistics_float16;

@@ -41,6 +41,14 @@ pub fn run_query(
     expr_arena: &mut Arena<AExpr>,
     observer: Option<Box<dyn QueryObserver>>,
 ) -> PolarsResult<QueryResult> {
+    #[cfg(feature = "parquet")]
+    if polars_config::config().parquet_direct_column_forwarding()
+        && observer.is_none()
+        && crate::direct_column_forwarding::try_run(node, ir_arena, expr_arena)?
+    {
+        return Ok(QueryResult::Single(DataFrame::empty()));
+    }
+
     let query = StreamingQuery::build(
         node,
         ir_arena,
