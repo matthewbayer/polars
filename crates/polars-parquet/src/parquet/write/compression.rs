@@ -35,9 +35,7 @@ fn compress_data(
         && page.descriptor.primitive_type.converted_type.is_none()
         && page.descriptor.max_rep_level == 0
         && page.num_nulls == Some(0)
-        && u32::try_from(page.buffer().len()).is_ok()
-        && std::env::var("POLARS_PARQUET_INT32_DELTA").is_ok_and(|v| v == "1")
-        && std::env::var("POLARS_PARQUET_INT32_RAW_ZSTD").is_ok_and(|v| v == "1");
+        && u32::try_from(page.buffer().len()).is_ok();
     let DataPage {
         mut buffer,
         header,

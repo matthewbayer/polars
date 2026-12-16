@@ -502,8 +502,6 @@ pub fn array_to_pages(
     let fast_delta = encoding == Encoding::RleDictionary
         && matches!(options.compression, CompressionOptions::Zstd(Some(level)) if level.compression_level() == 1)
         && matches!(nested, [Nested::Primitive(_)])
-        && primitive_array.dtype() == &ArrowDataType::Int32
-        && std::env::var("POLARS_PARQUET_INT32_DELTA").is_ok_and(|v| v == "1")
         && primitive::fast_delta::prefer_delta(primitive_array);
     if fast_delta {
         encoding = Encoding::DeltaBinaryPacked;
@@ -1589,6 +1587,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn high_cardinality_int32_uses_delta_at_zstd_level_one() {
+        let array = Int32Array::from_slice((0..4096).map(|i| i * 37).collect::<Vec<_>>());
+        let field = Field::new("key".into(), ArrowDataType::Int32, false);
+        let ParquetType::PrimitiveType(type_) = to_parquet_type(&field).unwrap() else {
+            unreachable!();
+        };
+        let nested = [Nested::primitive(None, false, array.len())];
+        let uses_delta = |level, encoding| {
+            let options = WriteOptions {
+                statistics: StatisticsOptions::default(),
+                version: Version::V1,
+                compression: CompressionOptions::Zstd(Some(ZstdLevel::try_new(level).unwrap())),
+                data_page_size: None,
+            };
+            let mut pages =
+                array_to_pages(&array, type_.clone(), &nested, options, encoding).unwrap();
+            matches!(pages.next().unwrap().unwrap(), Page::Data(page) if page.encoding() == Encoding::DeltaBinaryPacked)
+        };
+        let encoding = get_dtype_encoding(array.dtype())[0];
+        assert!(uses_delta(1, encoding));
+        assert!(!uses_delta(3, encoding));
+        assert!(!uses_delta(1, Encoding::Plain));
     }
 
     #[test]
