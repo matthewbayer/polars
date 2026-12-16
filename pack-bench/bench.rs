@@ -15,20 +15,28 @@ fn portable(values: &[i32; 256], base: i32, out: &mut [u8; 640]) {
     bitpacked::encode(&codes, black_box(20), out);
 }
 
+#[inline(never)]
+fn constant_width(values: &[i32; 256], base: i32, out: &mut [u8; 640]) {
+    let mut codes = [0u32; 256];
+    for i in 0..256 {
+        codes[i] = values[i].wrapping_sub(base) as u32;
+    }
+    bitpacked::encode(&codes, 20, out);
+}
+
 fn main() {
     let has_f = is_x86_feature_detected!("avx512f");
     let vbmi = is_x86_feature_detected!("avx512vbmi");
     println!("avx512f={has_f} avx512vbmi={vbmi}");
-    let mut arms: Vec<(&str, Pack)> = vec![("portable", portable)];
+    let mut arms: Vec<(&str, Pack)> =
+        vec![("portable", portable), ("constant_width", constant_width)];
     if has_f {
         arms.push(("avx512f", avx512::pack20));
     }
     if has_f && vbmi {
         arms.push(("vbmi", avx512::pack20_vbmi));
     }
-    if !has_f {
-        return;
-    }
+
     let mut seed = 657239801u32;
     let mut blocks = Vec::new();
     for i in 0..4096 {
