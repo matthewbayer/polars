@@ -6,12 +6,36 @@ use crate::parquet::page::{
 };
 use crate::parquet::{CowBuffer, FallibleStreamingIterator, compression};
 
+// Single-segment Zstandard frame with a four-byte content size and raw blocks.
+fn store_zstd_blocks(src: &[u8], out: &mut Vec<u8>) {
+    const BLOCK: usize = 128 * 1024;
+    out.reserve(9 + 3 * src.len().div_ceil(BLOCK) + src.len());
+    out.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0xa0]);
+    out.extend_from_slice(&(src.len() as u32).to_le_bytes());
+    let mut chunks = src.chunks(BLOCK).peekable();
+    while let Some(chunk) = chunks.next() {
+        let header = ((chunk.len() as u32) << 3) | u32::from(chunks.peek().is_none());
+        out.extend_from_slice(&header.to_le_bytes()[..3]);
+        out.extend_from_slice(chunk);
+    }
+}
+
 /// Compresses a [`DataPage`] into a [`CompressedDataPage`].
 fn compress_data(
     page: DataPage,
     mut compressed_buffer: Vec<u8>,
     compression: CompressionOptions,
 ) -> ParquetResult<CompressedDataPage> {
+    let try_raw = matches!(compression, CompressionOptions::Zstd(Some(level)) if level.compression_level() == 1)
+        && page.buffer().len() >= 64 * 1024
+        && page.encoding() == crate::parquet::encoding::Encoding::DeltaBinaryPacked
+        && page.descriptor.primitive_type.physical_type
+            == crate::parquet::schema::types::PhysicalType::Int32
+        && page.descriptor.primitive_type.logical_type.is_none()
+        && page.descriptor.primitive_type.converted_type.is_none()
+        && page.descriptor.max_rep_level == 0
+        && page.num_nulls == Some(0)
+        && u32::try_from(page.buffer().len()).is_ok();
     let DataPage {
         mut buffer,
         header,
@@ -26,6 +50,18 @@ fn compress_data(
     let num_nulls = num_nulls.expect("We should have num_nulls when we are writing");
     if compression != CompressionOptions::Uncompressed {
         match &header {
+            DataPageHeader::V1(_) if try_raw => {
+                let sample = &buffer[..8192];
+                let start = compressed_buffer.len();
+                compression::compress(compression, sample, &mut compressed_buffer)?;
+                let no_savings = compressed_buffer.len() - start >= sample.len();
+                compressed_buffer.truncate(start);
+                if no_savings {
+                    store_zstd_blocks(&buffer, &mut compressed_buffer);
+                } else {
+                    compression::compress(compression, &buffer, &mut compressed_buffer)?;
+                }
+            },
             DataPageHeader::V1(_) => {
                 compression::compress(compression, &buffer, &mut compressed_buffer)?;
             },
@@ -189,5 +225,18 @@ impl<I: Iterator<Item = ParquetResult<Page>>> Iterator for Compressor<I> {
         };
 
         Some(compress(page, compressed_buffer, self.compression))
+    }
+}
+
+#[cfg(all(test, feature = "zstd"))]
+#[test]
+fn raw_zstd_block_boundaries() {
+    for n in [65536, 131071, 131072, 131073, 262144, 300000] {
+        let input: Vec<_> = (0..n).map(|i| i as u8).collect();
+        let mut frame = vec![];
+        store_zstd_blocks(&input, &mut frame);
+        let mut actual = vec![];
+        compression::decompress(compression::Compression::Zstd, &frame, &mut actual, 0, n).unwrap();
+        assert_eq!(actual, input);
     }
 }
