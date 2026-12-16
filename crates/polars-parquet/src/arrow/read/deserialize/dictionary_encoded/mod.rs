@@ -240,12 +240,12 @@ unsafe fn write_kept_dense<
 }
 
 #[cold]
-fn oob_dict_idx() -> ParquetError {
+pub(super) fn oob_dict_idx() -> ParquetError {
     ParquetError::oos("Dictionary Index is out-of-bounds")
 }
 
 #[cold]
-fn no_more_bitpacked_values() -> ParquetError {
+pub(super) fn no_more_bitpacked_values() -> ParquetError {
     ParquetError::oos("Bitpacked Hybrid-RLE ran out before all values were served")
 }
 

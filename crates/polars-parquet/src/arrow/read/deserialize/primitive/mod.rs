@@ -6,6 +6,8 @@ use crate::parquet::types::NativeType as ParquetNativeType;
 use crate::read::deserialize::utils::Decoded;
 use crate::read::expr::ParquetScalar;
 
+#[cfg(all(target_arch = "x86_64", feature = "simd"))]
+mod avx512;
 mod fixed_len_decimal;
 mod float;
 mod integer;
