@@ -82,12 +82,17 @@ where
 
 /// Decoder of integer parquet type
 #[derive(Debug)]
-pub(crate) struct IntDecoder<P, T, D>(PrimitiveDecoder<P, T, D>)
+pub(crate) struct IntDecoder<P, T, D>
 where
     T: NativeType,
     P: ParquetNativeType,
     i64: num_traits::AsPrimitive<P>,
-    D: DecoderFunction<P, T>;
+    D: DecoderFunction<P, T>,
+{
+    inner: PrimitiveDecoder<P, T, D>,
+    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+    compact_dict: Option<Vec<i32>>,
+}
 
 impl<P, T, D> IntDecoder<P, T, D>
 where
@@ -98,7 +103,11 @@ where
 {
     #[inline]
     fn new(decoder: D) -> Self {
-        Self(PrimitiveDecoder::new(decoder))
+        Self {
+            inner: PrimitiveDecoder::new(decoder),
+            #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+            compact_dict: None,
+        }
     }
 }
 
@@ -133,7 +142,18 @@ where
     IntoDecoderFunction<P, T>: Default + DecoderFunction<P, T>,
 {
     pub(crate) fn cast_into() -> Self {
-        Self::new(IntoDecoderFunction::<P, T>::default())
+        let decoder = Self::new(IntoDecoderFunction::<P, T>::default());
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        if matches!(P::TYPE, crate::parquet::schema::types::PhysicalType::Int32)
+            && matches!(T::PRIMITIVE, polars_arrow::types::PrimitiveType::Int128)
+            && super::avx512::enabled()
+        {
+            return Self {
+                compact_dict: Some(Vec::new()),
+                ..decoder
+            };
+        }
+        decoder
     }
 }
 
@@ -178,10 +198,15 @@ where
             None,
             None,
             &mut BitmapBuilder::new(),
-            &mut self.0.intermediate,
+            &mut self.inner.intermediate,
             &mut target,
-            self.0.decoder,
+            self.inner.decoder,
         )?;
+        // Keep the physical INT32 dictionary from the widening pass for indexed reads.
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        if let Some(compact) = &mut self.compact_dict {
+            *compact = bytemuck::allocation::cast_vec(std::mem::take(&mut self.inner.intermediate));
+        }
         Ok(PrimitiveArray::new(
             T::PRIMITIVE.into(),
             target.into(),
@@ -331,7 +356,7 @@ where
         length: usize,
         value: &ParquetScalar,
     ) -> ParquetResult<()> {
-        self.0.extend_constant(decoded, length, value)
+        self.inner.extend_constant(decoded, length, value)
     }
 
     fn extend_filtered_with_state(
@@ -341,6 +366,54 @@ where
         filter: Option<Filter>,
         _chunks: &mut Vec<Self::Output>,
     ) -> ParquetResult<()> {
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        if state.is_optional
+            && let Some(mask) = &state.page_validity
+            // collect_flat turns an unfiltered page into a full-page range.
+            && (filter.is_none()
+                || matches!(&filter, Some(Filter::Range(r)) if r.start == 0 && r.end == mask.len()))
+            && mask.len() >= 128
+            && super::avx512::enabled()
+        {
+            if let StateTranslation::Plain(values) = &state.translation
+                && self.compact_dict.is_some()
+                // SAFETY: AVX-512F and POPCNT were detected above. Only the
+                // INT32 -> i128 cast enables compact_dict.
+                && unsafe { super::avx512::plain_decimal(values, mask, &mut decoded.0) }
+            {
+                decoded.1.extend_from_bitmap(mask);
+                return Ok(());
+            }
+            if let StateTranslation::Dictionary(indices) = &state.translation
+                && indices.len() == mask.set_bits()
+                && let Some(dict) = state.dict
+                && !dict.values().is_empty()
+                && dict.len() <= i32::MAX as usize
+            {
+                let values = dict.values().as_slice();
+                let compact = if size_of::<T>() == 4 {
+                    Some(bytemuck::cast_slice(values))
+                } else {
+                    self.compact_dict
+                        .as_deref()
+                        .filter(|v| v.len() == values.len())
+                };
+                if let Some(compact) = compact {
+                    // SAFETY: AVX-512F and POPCNT were detected above.
+                    unsafe {
+                        super::avx512::decode(
+                            indices.clone(),
+                            values,
+                            compact,
+                            mask,
+                            &mut decoded.0,
+                        )?;
+                    }
+                    decoded.1.extend_from_bitmap(mask);
+                    return Ok(());
+                }
+            }
+        }
         match state.translation {
             StateTranslation::Plain(ref mut values) => super::plain::decode(
                 values,
@@ -348,9 +421,9 @@ where
                 state.page_validity.as_ref(),
                 filter,
                 &mut decoded.1,
-                &mut self.0.intermediate,
+                &mut self.inner.intermediate,
                 &mut decoded.0,
-                self.0.decoder,
+                self.inner.decoder,
             ),
             StateTranslation::Dictionary(ref mut indexes) => dictionary_encoded::decode_dict(
                 indexes.clone(),
@@ -363,7 +436,7 @@ where
             ),
             StateTranslation::ByteStreamSplit(mut decoder) => {
                 let num_rows = decoder.len();
-                let mut iter = decoder.iter_converted(|v| self.0.decoder.decode(decode(v)));
+                let mut iter = decoder.iter_converted(|v| self.inner.decoder.decode(decode(v)));
 
                 unspecialized_decode(
                     num_rows,
@@ -386,7 +459,7 @@ where
                         use num_traits::AsPrimitive;
                         let value = values[i];
                         i += 1;
-                        Ok(self.0.decoder.decode(value.as_()))
+                        Ok(self.inner.decoder.decode(value.as_()))
                     },
                     filter,
                     state.page_validity,
