@@ -1,4 +1,5 @@
 mod basic;
+pub(crate) mod fast_delta;
 mod nested;
 
 pub use basic::{array_to_page_integer, array_to_page_plain};

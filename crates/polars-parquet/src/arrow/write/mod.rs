@@ -499,6 +499,15 @@ pub fn array_to_pages(
             )
         });
     };
+    let fast_delta = encoding == Encoding::RleDictionary
+        && matches!(options.compression, CompressionOptions::Zstd(Some(level)) if level.compression_level() == 1)
+        && matches!(nested, [Nested::Primitive(_)])
+        && primitive_array.dtype() == &ArrowDataType::Int32
+        && std::env::var("POLARS_PARQUET_INT32_DELTA").is_ok_and(|v| v == "1")
+        && primitive::fast_delta::prefer_delta(primitive_array);
+    if fast_delta {
+        encoding = Encoding::DeltaBinaryPacked;
+    }
     if let Encoding::RleDictionary = encoding {
         // Only take this path for primitive columns
         if matches!(nested.first(), Some(Nested::Primitive(_))) {
@@ -538,6 +547,9 @@ pub fn array_to_pages(
         let mut right_array = primitive_array.clone();
         let mut right_nested = nested.clone();
         slice_parquet_array(right_array.as_mut(), &mut right_nested, offset, length);
+        if fast_delta {
+            return primitive::fast_delta::page(right_array.as_ref(), options, type_.clone());
+        }
 
         array_to_page(
             right_array.as_ref(),
